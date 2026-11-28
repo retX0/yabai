@@ -125,6 +125,7 @@ static CFStringRef (*p_SLSCopyManagedDisplayForSpace)(int, uint64_t);
 static void (*p_SLSMoveWindowsToManagedSpace)(int, CFArrayRef, uint64_t);
 static void (*p_SLSShowSpaces)(int, CFArrayRef);
 static void (*p_SLSHideSpaces)(int, CFArrayRef);
+static CGError (*p_SLSMoveManagedSpaceToDisplayIndex)(int, uint64_t, CFStringRef, int);
 static CFTypeRef (*p_SLSTransactionCreate)(int);
 static CGError (*p_SLSTransactionCommit)(CFTypeRef, int);
 static CGError (*p_SLSTransactionOrderWindowGroup)(CFTypeRef, uint32_t, int, uint32_t);
@@ -179,6 +180,7 @@ static int (*p_CGWindowLevelForKey)(int);
 #define SLSMoveWindowsToManagedSpace p_SLSMoveWindowsToManagedSpace
 #define SLSShowSpaces    p_SLSShowSpaces
 #define SLSHideSpaces    p_SLSHideSpaces
+#define SLSMoveManagedSpaceToDisplayIndex p_SLSMoveManagedSpaceToDisplayIndex
 #define SLSTransactionCreate p_SLSTransactionCreate
 #define SLSTransactionCommit p_SLSTransactionCommit
 #define SLSTransactionOrderWindowGroup p_SLSTransactionOrderWindowGroup
@@ -211,6 +213,10 @@ struct sa_state {
     uint64_t animation_time_addr;
     bool sequoia;
     bool tahoe;
+    /* Dock 27.2+ has no Swift function that moves a space between
+     * displays. WindowServer does the move, and Dock updates its own
+     * model from the WindowManager SpaceChangeDelta it gets back. */
+    bool move_space_ws;
 };
 
 static struct sa_state S;
@@ -378,6 +384,24 @@ static uint64_t decode_adrp_add(uint64_t addr, uint64_t offset)
     return (offset & 0xfffffffffffff000) + value_64 + imm12;
 }
 
+/* Same as decode_adrp_add, for `adrp xN, page ; ldr xM, [xN, #imm]`
+ * (64-bit unsigned-offset load, imm12 scaled by 8). */
+static uint64_t decode_adrp_ldr(uint64_t addr, uint64_t offset)
+{
+    uint32_t adrp_instr = *(uint32_t *)addr;
+
+    uint32_t immlo = (0x60000000 & adrp_instr) >> 29;
+    uint32_t immhi = (0xffffe0 & adrp_instr) >> 3;
+
+    int32_t value = (immhi | immlo) << 12;
+    int64_t value_64 = value;
+
+    uint32_t ldr_instr = *(uint32_t *)(addr + 4);
+    uint64_t imm12 = ((ldr_instr & 0x3ffc00) >> 10) << 3;
+
+    return (offset & 0xfffffffffffff000) + value_64 + imm12;
+}
+
 /* dock base = image header of the host process (Dock itself) scanned via
  * mach_vm_region in the loader? No — inside Dock, find its own __TEXT. */
 static uint64_t dock_base(void)
@@ -483,6 +507,8 @@ static struct vpat pat_fix_animation(struct osver v)
     return (struct vpat){0, NULL};
 }
 
+static bool responds_to(id obj, SELv s);
+
 static void init_instances(void)
 {
     struct osver v = os_version();
@@ -522,6 +548,25 @@ static void init_instances(void)
         }
     }
 
+    if (!S.dppm && v.major >= 27) {
+        /* Dock 27.2 removed -[DPRemoteConnection _handleEvent:]. The same
+         * global is now read by the GetDesktopForDisplayAndSpace handler:
+         * adrp x8, g@PAGE ; ldr x0, [x8, g@PAGEOFF] ; mov x2, x21 ; mov x3, x22 ; bl
+         * hex_find_seq only has whole-byte wildcards, so check the two
+         * instructions by hand and keep scanning on a false match. */
+        const char *pat = "?? ?? ?? ?? 00 ?? ?? F9 E2 03 15 AA E3 03 16 AA ?? ?? ?? 94";
+        for (uint64_t a = hex_find_seq(baseaddr, pat); a && !S.dppm; a = hex_find_seq(a + 4, pat)) {
+            uint32_t adrp_instr = *(uint32_t *)a;
+            uint32_t ldr_instr = *(uint32_t *)(a + 4);
+            if ((adrp_instr & 0x9f00001f) != 0x90000008) continue; /* adrp x8 */
+            if ((ldr_instr & 0xffc003ff) != 0xf9400100) continue;  /* ldr x0, [x8, #imm] */
+            uint64_t off = decode_adrp_ldr(a, a - baseaddr);
+            id obj = *(id *)(baseaddr + off);
+            if (obj && responds_to(obj, sel("spaceBecameFirst:onDisplay:")))
+                S.dppm = p_objc_retain(obj);
+        }
+    }
+
     p = pat_add_space(v);
     if (p.pat) {
         uint64_t a = hex_find_seq(baseaddr + p.off, p.pat);
@@ -539,6 +584,13 @@ static void init_instances(void)
         uint64_t a = hex_find_seq(baseaddr + p.off, p.pat);
         if (a) S.move_space_fp = (uint64_t)__builtin_ptrauth_sign_unauthenticated((void *)a, 0, 0);
     }
+
+    /* Dock 27.2+: the Swift move function above is gone. Its replacement
+     * (called from the WindowManager SpaceChangeDelta handler) only updates
+     * Dock's model and wallpaper. The move itself is done by WindowServer,
+     * and Dock follows the delta it gets back. */
+    if (!S.move_space_fp && v.major >= 27 && p_SLSMoveManagedSpaceToDisplayIndex)
+        S.move_space_ws = true;
 
     p = pat_set_front_window(v);
     if (p.pat) {
@@ -787,6 +839,33 @@ static void on_main_space_move(void *arg)
     asm__call_move_space(c->space, c->dest_space, c->dest_display_uuid, c->dock_spaces, c->fp);
 }
 
+/* Dock 27.2+: put the source space right after dest_space on the dest
+ * display. The index is the position in that display's space list with
+ * the source space left out, which is what WindowServer expects for moves
+ * both across displays and within one display. */
+static void on_main_space_move_ws(void *arg)
+{
+    struct main_ctx *c = arg;
+    uint64_t source_sid = get_space_id(c->space);
+    uint64_t dest_sid = get_space_id(c->dest_space);
+
+    id spaces = ((id (*)(id, SELv, CFStringRef))objc_msgSend)(
+        S.dock_spaces, sel("spacesForDisplay:"), c->dest_display_uuid);
+    if (!spaces) return;
+
+    int index = 0, after = -1;
+    CFIndex count = CFArrayGetCount((CFArrayRef)spaces);
+    for (CFIndex i = 0; i < count; i++) {
+        uint64_t sid = get_space_id((id)CFArrayGetValueAtIndex((CFArrayRef)spaces, i));
+        if (sid == source_sid) continue;
+        if (sid == dest_sid) after = index;
+        index++;
+    }
+    if (after < 0) return;
+
+    SLSMoveManagedSpaceToDisplayIndex(SLSMainConnectionID(), source_sid, c->dest_display_uuid, after + 1);
+}
+
 static void on_main_dppm_move(void *arg)
 {
     struct main_ctx *c = arg;
@@ -908,7 +987,7 @@ static void do_space_destroy(char *message)
 
 static void do_space_move(char *message)
 {
-    if (!S.dock_spaces || !S.dppm || !S.move_space_fp) return;
+    if (!S.dock_spaces || !S.dppm || !(S.move_space_fp || S.move_space_ws)) return;
 
     uint64_t source_space_id, dest_space_id, source_prev_space_id;
     unpack(source_space_id);
@@ -963,7 +1042,7 @@ static void do_space_move(char *message)
                          .display_space = dest_display_space,
                          .dest_display_uuid = dest_display_uuid, .dock_spaces = S.dock_spaces,
                          .fp = S.move_space_fp};
-    dispatch_sync_f(p_dispatch_main_q, &c, on_main_space_move);
+    dispatch_sync_f(p_dispatch_main_q, &c, S.move_space_ws ? on_main_space_move_ws : on_main_space_move);
 
     struct main_ctx d = {.space = source_space, .dest_display_id = dest_display_id,
                          .dest_display_uuid = dest_display_uuid};
@@ -1328,7 +1407,8 @@ static void do_handshake(int fd)
     if (S.dppm)                 attrib |= OSAX_ATTRIB_DPPM;
     if (S.add_space_fp)         attrib |= OSAX_ATTRIB_ADD_SPACE;
     if (S.remove_space_fp)      attrib |= OSAX_ATTRIB_REM_SPACE;
-    if (S.move_space_fp)        attrib |= OSAX_ATTRIB_MOV_SPACE;
+    if (S.move_space_fp ||
+        S.move_space_ws)        attrib |= OSAX_ATTRIB_MOV_SPACE;
     if ((S.tahoe && p_wm_metadata && p_wm_shared && p_wm_request_control &&
          p_wm_activate_window && p_swift_release && p_swift_errorRelease) ||
         S.set_front_window_fp) attrib |= OSAX_ATTRIB_SET_WINDOW;
@@ -1466,6 +1546,7 @@ static bool resolve_all(dlsym_fn d)
     RS(p_SLSMoveWindowsToManagedSpace,         "SLSMoveWindowsToManagedSpace");
     RS(p_SLSShowSpaces,                        "SLSShowSpaces");
     RS(p_SLSHideSpaces,                        "SLSHideSpaces");
+    RS(p_SLSMoveManagedSpaceToDisplayIndex,    "SLSMoveManagedSpaceToDisplayIndex");
     RS(p_SLSTransactionCreate,                 "SLSTransactionCreate");
     RS(p_SLSTransactionCommit,                 "SLSTransactionCommit");
     RS(p_SLSTransactionOrderWindowGroup,       "SLSTransactionOrderWindowGroup");
